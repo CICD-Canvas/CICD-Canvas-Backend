@@ -20,7 +20,48 @@ This is a minimal **FastAPI** application designed to manage CI/CD pipeline jobs
 
 ### 1. Installation
 
-Install the required Python packages:
+# create & activate venv
+python -m venv .venv
 
-```bash
-pip install fastapi uvicorn pydantic python-dotenv boto3
+# Windows (Git Bash):
+source .venv/Scripts/activate
+
+# install deps
+pip install -r requirements.txt
+
+### 2. Set environment variables
+API_PORT=8080
+AWS_REGION=us-east-1
+AWS_PROFILE=mayank_acc
+DDB_JOBS_TABLE=cicdgen_jobs
+S3_BUCKET=cicdgen-artifacts-mayank
+
+### 3. Run
+uvicorn app:app --host 0.0.0.0 --port 8080 --reload
+
+python worker.py ## in a different shell
+
+### create a job 
+JOB_ID=$(curl -s -X POST http://localhost:8080/api/v1/pipelines \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"build-main"}' \
+  | python -c "import sys,json;print(json.load(sys.stdin)['jobId'])")
+echo "JOB_ID=$JOB_ID"
+
+# read it back
+curl -s "http://localhost:8080/api/v1/pipelines/$JOB_ID"
+# → {"jobId":"...","name":"build-main","status":"QUEUED"}
+
+### upload an artifact
+echo "hello from ci" > artifact.txt
+curl -s -X POST http://localhost:8080/api/v1/pipelines/artifacts/upload \
+  -F job_id="$JOB_ID" \
+  -F file=@artifact.txt
+# → {"bucket":"...","key":"<JOB_ID>/artifact.txt","url":"https://..."}
+
+
+### watch status change 
+while true; do curl -s "http://localhost:8080/api/v1/pipelines/$JOB_ID"; echo; sleep 2; done
+
+
+
