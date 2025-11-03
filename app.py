@@ -53,15 +53,15 @@ app = FastAPI(title="CI/CD Tiny API")
 
 class PipelineCreate(BaseModel):
     name: str
+    # if omitted or "__AUTO__", we expect <jobId>/artifact.txt to be uploaded before processing
+    requiredKey: Optional[str] = "__AUTO__"
 
 @app.get("/health")
 def health():
-    # Keep it simple (no DB ping needed)
     return {"status": "ok"}
 
 @app.get("/aws/whoami")
 def aws_whoami():
-    """Quick sanity endpoint to see what AWS identity the app is using."""
     try:
         idn = aws_session().client("sts").get_caller_identity()
         return {"profile_used": AWS_PROFILE, "region": AWS_REGION, "caller_identity": idn}
@@ -73,9 +73,22 @@ def create_pipeline(payload: PipelineCreate):
     try:
         table = ddb().Table(DDB_TABLE)
         job_id = str(uuid4())
-        item = {"jobId": job_id, "name": payload.name, "status": "QUEUED"}
+
+        # decide the required key
+        required_key = payload.requiredKey
+        if not required_key or required_key == "__AUTO__":
+            required_key = f"{job_id}/artifact.txt"
+
+        item = {
+            "jobId": job_id,
+            "name": payload.name,
+            "status": "QUEUED",
+            "requiredKey": required_key,
+        }
         table.put_item(Item=item)
-        return {"jobId": job_id, "status": "QUEUED"}
+        return {"jobId": job_id, "status": "QUEUED", "requiredKey": required_key}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"DDB error: {e}")
 
@@ -88,6 +101,8 @@ def get_pipeline(job_id: str):
         if not item:
             raise HTTPException(status_code=404, detail="Not found")
         return item
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"DDB error: {e}")
 

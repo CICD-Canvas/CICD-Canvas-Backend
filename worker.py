@@ -2,6 +2,7 @@ import os, time
 import boto3
 from boto3.dynamodb.conditions import Attr
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 load_dotenv()  # now os.getenv() reads from .env automatically
 
@@ -21,54 +22,82 @@ ddb   = _sess.resource("dynamodb", config=Config(retries={"max_attempts":5,"mode
 s3    = _sess.client("s3", config=Config(retries={"max_attempts":5,"mode":"standard"}))
 table = ddb.Table(DDB_TABLE)
 
+def s3_exists(bucket: str, key: str) -> bool:
+    """
+    Check if an object exists in S3 without downloading it.
+    We only use this to gate job processing; we don't upload anything.
+    """
+    try:
+        s3.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        # 404 means not found; anything else is a real error
+        if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+            return False
+        raise
+
 def claim_one():
     """
-    Find a job with status missing or QUEUED and atomically set it to IN_PROGRESS.
+    Find a job that is QUEUED or WAITING_FOR_ARTIFACT.
+    If its requiredKey exists in S3, atomically set it to IN_PROGRESS and return it.
+    Otherwise set it to WAITING_FOR_ARTIFACT and skip.
     """
     res = table.scan(
-        FilterExpression=Attr("status").not_exists() | Attr("status").eq("QUEUED"),
-        Limit=1,
+        FilterExpression=Attr("status").not_exists() | Attr("status").is_in(["QUEUED","WAITING_FOR_ARTIFACT"]),
+        Limit=5,
     )
-    items = res.get("Items", [])
-    if not items:
-        return None
+    for job in res.get("Items", []):
+        job_id = job["jobId"]
+        required_key = job.get("requiredKey", f"{job_id}/artifact.txt")
 
-    job = items[0]
-    job_id = job["jobId"]
+        # If a required artifact is specified, ensure it exists before claiming
+        if S3_BUCKET and required_key and not s3_exists(S3_BUCKET, required_key):
+            table.update_item(
+                Key={"jobId": job_id},
+                UpdateExpression="SET #s = :waiting",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":waiting": "WAITING_FOR_ARTIFACT"},
+            )
+            continue
 
-    # Conditional claim to avoid multiple workers doing the same job.
-    table.update_item(
-        Key={"jobId": job_id},
-        UpdateExpression="SET #s = :inprog",
-        ConditionExpression="attribute_not_exists(#s) OR #s = :queued",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":inprog": "IN_PROGRESS", ":queued": "QUEUED"},
-    )
-    job["status"] = "IN_PROGRESS"
-    return job
+        # Claim atomically so two workers don't double-process
+        table.update_item(
+            Key={"jobId": job_id},
+            UpdateExpression="SET #s = :inprog",
+            ConditionExpression="attribute_not_exists(#s) OR #s IN (:queued,:waiting)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":inprog": "IN_PROGRESS",
+                ":queued": "QUEUED",
+                ":waiting": "WAITING_FOR_ARTIFACT",
+            },
+        )
+        job["status"] = "IN_PROGRESS"
+        job["requiredKey"] = required_key
+        return job
 
-def process(job):
-    """
-    Write a result file to S3 and return info with a presigned URL.
-    """
-    job_id = job["jobId"]
-    key = f"{job_id}/result.txt"
-    body = f"Build OK for job {job_id}\n".encode()
-    s3.put_object(Bucket=S3_BUCKET, Key=key, Body=body)
-    url = s3.generate_presigned_url("get_object", Params={"Bucket": S3_BUCKET, "Key": key}, ExpiresIn=3600)
-    return {"key": key, "url": url}
+    return None
+
 
 def mark_done(job_id, info):
+    
+    expr   = "SET #s = :done"
+    names  = {"#s": "status"}
+    values = {":done": "DONE"}
+
+    if info is not None:
+        expr += ", #i = :info"
+        names["#i"]   = "info"
+        values[":info"] = info
+
     table.update_item(
         Key={"jobId": job_id},
-        UpdateExpression="SET #s = :done, #i = :info",
-        ExpressionAttributeNames={"#s": "status", "#i": "info"},
-        ExpressionAttributeValues={":done": "DONE", ":info": info},
+        UpdateExpression=expr,
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values,
     )
 
 def main():
-    if not S3_BUCKET:
-        raise SystemExit("S3_BUCKET not set")
     print("Worker running… (Ctrl+C to stop)")
     while True:
         try:
@@ -76,12 +105,14 @@ def main():
             if not job:
                 time.sleep(2)
                 continue
-            info = process(job)
-            mark_done(job["jobId"], info)
-            print("Processed:", job["jobId"])
+
+            # no processing step; just mark DONE
+            mark_done(job["jobId"], None)
+            print("Processed (DONE):", job["jobId"])
         except Exception as e:
             print("Worker error:", e)
             time.sleep(2)
+
 
 if __name__ == "__main__":
     main()
